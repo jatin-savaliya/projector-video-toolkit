@@ -126,12 +126,12 @@ The tool asks for the folder's "path", which is its address on your computer.
 The tool then checks each video. You will see lines like these:
 
 ```
-[1/4] Movie One.mkv ... COMPATIBLE  (video: h264 | audio: aac)
-[2/4] Movie Two.mp4 ... NOT COMPATIBLE  (video: hevc | audio: aac)
-[3/4] Movie Three.avi ... NOT COMPATIBLE  (video: h264 | audio: ac3+aac)
+[1/4] Movie One.mp4 ... COMPATIBLE
+[2/4] Movie Two.mp4 ... NOT COMPATIBLE  (pixel format yuv420p10le (10-bit); H.264 profile High 10)
+[3/4] Movie Three.avi ... NOT COMPATIBLE  (2 audio tracks (projector plays only the first); audio ac3; container .avi)
 ```
 
-- **COMPATIBLE** (green): the projector should play it. The file is renamed to `Movie One_compatible.mkv`.
+- **COMPATIBLE** (green): the projector should play it. The file is renamed to `Movie One_compatible.mp4`.
 - **NOT COMPATIBLE** (red): the projector probably won't play it. The file is renamed to `Movie Two_not_compatible.mp4`.
 - **UNREADABLE** (yellow): the tool couldn't read the file at all. It is left untouched.
 
@@ -150,7 +150,7 @@ Renamed _not_compatible      : 2
 -----------------------------------------
 ```
 
-"Skipped (already tagged)" counts files whose names already end in `_compatible` or `_not_compatible`. They are not checked again, which makes repeated scans of a big folder fast.
+"Skipped (already tagged)" counts files whose names already end in `_compatible` or `_not_compatible`. They are not checked again, with one exception: before scanning, the tool rechecks `_compatible` files. If any would not play, it lists them and asks `Apply these renames? (y/N)`. A converted file is renamed to `.failed` (delete it yourself later) and its original is offered for converting again; an original is renamed to `_not_compatible`.
 
 ### Choosing what to convert
 
@@ -171,6 +171,8 @@ Type one of these and press **Enter**:
 | `1,2` | Converts files 1 and 2, one after the other |
 | `all` | Converts every file in the list |
 | (just press Enter) | Skips converting for now |
+
+If a chosen file has several audio tracks, the tool lists them and asks which one to keep (press Enter for track 1). It asks for all files first, then says `you can leave it running now`.
 
 Converting can take a long time, from a few seconds to well over an hour per movie, depending on what needs changing. You will see ffmpeg's progress text scrolling. **Leave the window open.**
 
@@ -193,7 +195,7 @@ You can run the scanner on the same folder whenever you add new videos. Already-
 
 ### If a conversion was interrupted
 
-If you closed the window or the computer shut down during a conversion, a leftover file ending in `_underTranscoding_not_compatible.mp4` remains. The next scan lists these and asks `Delete these incomplete files? (y/N)`. Type `y` to remove them. Your original files are not affected.
+If you closed the window or the computer shut down during a conversion, a leftover file ending in `_underTranscoding_not_compatible.mp4` remains. The next scan lists these and asks `Delete these incomplete files? (y/N)`. Type `y` to remove them. Your original files are not affected. A file that another scanner window is still converting is left alone and not offered for deletion.
 
 ---
 
@@ -291,7 +293,7 @@ Read the red error text printed above it. Common causes:
 The failed temporary file is removed automatically, and your original is untouched.
 
 ### The file is labelled COMPATIBLE but still doesn't play on the projector
-The tools only check the codecs. Some projectors also fail on 4K video, 10-bit colour, an unusual frame rate or a very high bitrate. If this happens, tell the project's maintainer which file it was, or try converting the file anyway using `make_compatible.bat` after removing `_compatible` from its name.
+The scanner checks codecs, 10-bit colour, profile, level, resolution, HDR, audio tracks and container, but not frame rate or bitrate. If a file still fails, tell the project's maintainer which file it was, or try converting the file anyway using `make_compatible.bat` after removing `_compatible` from its name.
 
 ### Conversion is very slow
 Converting video is demanding. A long movie can take a long time on an older laptop. Files where only the audio needs changing are much faster, because the video is copied.

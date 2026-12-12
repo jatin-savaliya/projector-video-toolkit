@@ -38,14 +38,17 @@ For a step-by-step walkthrough with explanations of every screen, read the [Begi
 
 ## How a file is judged
 
-A video is **compatible** when:
+A video is **compatible** when all of these hold:
 
-- the video codec is **H.264**, and
-- **every** audio track is **AAC**.
+- the video is **8-bit H.264** (`yuv420p`), profile Baseline/Main/High, level 4.1 or lower, at most 1920x1080, and not HDR;
+- there is **exactly one** audio track, and it is plain **AAC (AAC-LC)**, not HE-AAC;
+- the file is an **.mp4**.
 
-Anything else is **not compatible**. The container (MP4, MKV, ...) is not checked. If your projector plays MKV files with H.264 and AAC inside, they are treated as compatible.
+Anything else is **not compatible**. 10-bit H.264 is the common trap: the projector plays the sound but shows a blank picture.
 
-When a file is converted, only the parts that need it are re-encoded: H.264 video is copied as-is, and each audio track that is already AAC is copied as-is. Subtitles are always dropped.
+When a file is converted, video that already passes is copied as-is; otherwise it is re-encoded to 8-bit H.264 (scaled down to 1080p, HDR tone-mapped to SDR). If the file has several audio tracks you pick one to keep, and the tool asks for all picks before converting starts. Subtitles and chapters are dropped.
+
+Each scan also rechecks files already tagged `_compatible`. Converted files that fail the current rules are renamed to `.failed` so their originals can be converted again.
 
 ---
 
@@ -66,7 +69,7 @@ When a file is converted, only the parts that need it are re-encoded: H.264 vide
 
 ## Known limitations
 
-- Only codecs are checked. A file with H.264 + AAC can still fail on a projector if it is 4K, 10-bit, or uses an unusual profile or frame rate.
+- Frame rate and bitrate are not checked.
 - Only the first video stream is kept. Subtitles are always removed.
 - Only files directly inside the chosen folder are scanned, not subfolders.
 - Tested with a PANSEBA budget projector. Other projectors may support different formats.

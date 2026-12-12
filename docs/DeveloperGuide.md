@@ -83,9 +83,10 @@ How it works:
 ### Flow
 
 ```
-prompt for folder  ->  validate  ->  offer to delete leftover partial files
-   ->  Invoke-Scan (probe + rename)  ->  summary
-   ->  loop: Get-Pending -> numbered list -> parse selection -> Invoke-Transcode
+prompt for folder  ->  validate  ->  offer to delete leftover partial files (skip ones in use)
+   ->  Invoke-Recheck (re-probe _compatible files)  ->  Invoke-Scan (probe + rename)  ->  summary
+   ->  loop: Get-Pending -> numbered list -> parse selection
+            -> Select-AudioTrack for every chosen file -> Invoke-Transcode each
    ->  "Scan another folder?" -> repeat or exit
 ```
 
@@ -94,10 +95,14 @@ prompt for folder  ->  validate  ->  offer to delete leftover partial files
 | Function | Responsibility |
 |----------|----------------|
 | `Find-Tool` | Locate `ffmpeg.exe` / `ffprobe.exe`. |
-| `Get-Codecs` | Returns `{ Video: string, Audio: string[] }` from two ffprobe calls. |
-| `Test-Compat` | `true` only if video is `h264` and every audio codec is `aac`. |
-| `Format-Codecs` | Human-readable codec summary for console output. |
+| `Get-Info` | One ffprobe call (`-of json`). Returns `{ Video, Audio[] }`: the first video stream that is not an attached picture, and all audio streams, with codec, profile, pix_fmt, size, level, channels, color_transfer, language, title. |
+| `Get-VideoProblems` | Reasons the video stream won't play (codec, pix_fmt, profile, level, resolution, HDR). Empty = video can be copied. |
+| `Test-AudioOk` | `true` only for `aac` with profile `LC`. |
+| `Get-Problems` | Video problems plus: more than one audio track, any non-AAC-LC track, container other than `.mp4`. Empty = compatible. |
+| `Test-InUse` | Tries an exclusive open; `true` if another process (ffmpeg in another window) holds the file. |
+| `Invoke-Recheck` | Re-probes `_compatible` files. On confirmation, renames failures to `<name>.failed` if a `<base>_not_compatible.*` original exists, else to `<base>_not_compatible<ext>`. |
 | `Invoke-Scan` | Lists direct-child files with a video extension, skips tagged ones, probes, renames, returns counters. |
+| `Select-AudioTrack` | For files with more than one audio track, lists tracks and returns the chosen index (Enter = 0). |
 | `Get-Pending` | Files tagged `_not_compatible` that have no matching `<base>_compatible.mp4` yet. |
 | `Invoke-Transcode` | Builds and runs the ffmpeg command for one file; renames the output on success. |
 
@@ -124,22 +129,22 @@ For one file, `Invoke-Transcode`:
 
 1. Derives `$base` by stripping `_not_compatible` from the base name.
 2. Defines `$final = <base>_compatible.mp4` and `$temp = <base>_underTranscoding_not_compatible.mp4`. If `$final` exists, it skips the file.
-3. Re-probes the file with `Get-Codecs`.
-4. Video: if the codec is not `h264`, use `-c:v libx264 -preset medium -crf 20`, otherwise `-c:v copy`.
-5. Audio, **per track** `k` in probe order: if the codec is not `aac`, use `-c:a:k aac -b:a:k 192k -ar:a:k 48000`, otherwise `-c:a:k copy`.
-6. Runs ffmpeg writing to `$temp`. On exit code 0, moves `$temp` to `$final`. On failure, deletes `$temp`.
+3. Uses the probe and chosen audio track `k` gathered before the batch started.
+4. Video: if `Get-VideoProblems` is empty, `-c:v copy`. Otherwise `-c:v libx264 -preset medium -crf 20 -profile:v high -level:v 4.1 -pix_fmt yuv420p` with a filter that scales down to fit 1920x1080 and, for HDR (`smpte2084`/`arib-std-b67`), tone-maps to BT.709 with `zscale` + `tonemap=hable`.
+5. Audio: maps only `0:a:k`. AAC-LC is copied; anything else becomes `aac 192k 48000`, downmixed to stereo if it has more than 2 channels. The track is marked default.
+6. Runs ffmpeg writing to `$temp`. On exit code 0, moves `$temp` to `$final` and re-probes it, warning if it still fails `Get-Problems`. On failure, deletes `$temp`.
 
-Resulting command shape for a file with H.264 video and two audio tracks (AC-3, AAC):
+Resulting command shape for a 10-bit H.264 file with two audio tracks where the user kept track 2 (AC-3 5.1):
 
 ```text
-ffmpeg -hide_banner -y -i "<in>" -map 0:v:0 -map 0:a? ^
-  -c:v copy ^
-  -c:a:0 aac -b:a:0 192k -ar:a:0 48000 ^
-  -c:a:1 copy ^
-  -sn -dn "<base>_underTranscoding_not_compatible.mp4"
+ffmpeg -hide_banner -y -i "<in>" -map 0:V:0 -map 0:a:1 ^
+  -c:v libx264 -preset medium -crf 20 -profile:v high -level:v 4.1 -pix_fmt yuv420p ^
+  -vf "scale=w='min(1920,iw)':h='min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,format=yuv420p" ^
+  -c:a aac -b:a 192k -ar 48000 -ac 2 -disposition:a:0 default ^
+  -sn -dn -map_chapters -1 -movflags +faststart "<base>_underTranscoding_not_compatible.mp4"
 ```
 
-`-map 0:a?` maps all audio streams, and the trailing `?` makes the mapping optional so a file with no audio does not error. The per-stream indices `a:k` line up with the order ffprobe reports audio streams.
+`0:V:0` (capital V) skips attached cover pictures. Chapters are dropped because MP4 stores them as an extra text track that cheap players may trip over.
 
 The output is always `.mp4`. A leftover `_underTranscoding_not_compatible.mp4` after an interrupted run is detected at the start of the next scan and the user is asked whether to delete it.
 
@@ -238,10 +243,11 @@ The tools are **stateless**. All state lives in file names, so there is no datab
 | `X_compatible.ext` | Passed the check, or is a converted output (`X_compatible.mp4`). Skipped on later scans. |
 | `X_not_compatible.ext` | Failed the check. Kept as the original after conversion. Skipped on later scans, listed as pending until `X_compatible.mp4` exists. |
 | `X_underTranscoding_not_compatible.mp4` | In-progress or interrupted conversion output. Never mistaken for a finished file. |
+| `X_compatible.mp4.failed` | A converted file that failed a later recheck. Not a video extension, so it is ignored; delete by hand. |
 | `X_1audio.ext` | Output of `keep_one_audio.bat`. Carries neither tag, so the scanner will probe and tag it on its next run. |
 | `X_underProcessing.ext` | In-progress output of `keep_one_audio.bat`. Delete by hand if a run was interrupted. |
 
-If you rename the tags, update every place they occur: the skip regex in `Invoke-Scan`, the two regexes in `Get-Pending`, the strip regex in `Invoke-Transcode`, the leftover detection in the main loop, and the README/guides.
+If you rename the tags, update every place they occur: the skip regex in `Invoke-Scan`, the two regexes in `Invoke-Recheck`, the two regexes in `Get-Pending`, the strip regex in `Invoke-Transcode`, the leftover detection in the main loop, and the README/guides.
 
 ## 9. Customisation recipes
 
@@ -251,22 +257,13 @@ All edits are in the PowerShell section of the relevant `.bat` file.
 
 **Change the target video quality**: in `Invoke-Transcode`, adjust `'-preset', 'medium', '-crf', '20'`. Lower CRF gives higher quality and larger files; slower presets give smaller files at the same quality but take longer.
 
-**Change the audio bitrate or sample rate**: edit `'-b:a:$k'`, `'192k'` and `'48000'`.
+**Change the audio bitrate or sample rate**: edit `'192k'` and `'48000'` in `Invoke-Transcode`.
 
-**Accept more audio codecs as compatible** (for example AC-3): change the rule in `Test-Compat` and the per-track test in `Invoke-Transcode` together, otherwise scanning and conversion disagree. Verify your projector actually plays them first.
+**Change the projector limits** (resolution, H.264 level, allowed profiles and pixel formats): edit `$MaxWidth`, `$MaxHeight`, `$MaxLevel`, `$OkProfiles`, `$OkPixFmts` at the top. Scanning, rechecking and transcoding all read them.
 
-**Add a pixel-format and profile check** (rejects 10-bit and High 4:4:4 H.264, which many projectors can't play):
+**Accept more audio codecs as compatible** (for example AC-3): change `Test-AudioOk`. Scanning and conversion both use it. Verify your projector actually plays them first.
 
-1. Extend the video probe in `Get-Codecs`:
-   ```text
-   -show_entries stream=codec_name,profile,pix_fmt -of csv=p=0
-   ```
-   The output order is `codec_name,profile,pix_fmt`.
-2. Add `Profile` and `PixFmt` to the returned object.
-3. In `Test-Compat`, require `PixFmt -eq 'yuv420p'` as well.
-4. In `Invoke-Transcode`, add `'-pix_fmt','yuv420p'` to `$vopts`. Note that a file that fails only on pixel format must be re-encoded, so the `-c:v copy` branch must not be used for it.
-
-**Add a resolution limit**: probe `width,height` the same way, treat anything above your projector's native resolution as incompatible, and add `-vf scale=-2:1080` (or your limit) to the re-encode branch.
+**Accept MKV**: change the container test in `Get-Problems`. Outputs stay `.mp4`.
 
 **Change the temporary or output names**: edit `$final` and `$temp` in `Invoke-Transcode`, then see section 8 for every place that depends on them.
 
@@ -296,13 +293,14 @@ ffmpeg -f lavfi -i testsrc=duration=5:size=640x360:rate=25 ^
 
 Scanner:
 - [ ] `ok_h264_aac.mp4` is renamed `_compatible`.
-- [ ] `bad_mpeg4_ac3.mkv` and `multi_audio.mkv` are renamed `_not_compatible` (the latter because one audio track is AC-3).
+- [ ] `bad_mpeg4_ac3.mkv` and `multi_audio.mkv` are renamed `_not_compatible` (the latter for two audio tracks, AC-3 and MKV).
+- [ ] A 10-bit file (`-pix_fmt yuv420p10le`) is `_not_compatible`; a 10-bit file already named `X_compatible.mp4` is caught by the recheck.
 - [ ] A second run skips all three files.
 - [ ] A subfolder's videos are ignored.
 - [ ] A non-video file (for example `notes.txt`) is ignored.
 - [ ] A zero-byte `fake.mp4` is reported UNREADABLE and left untouched.
 - [ ] Choosing `all` converts both pending files; outputs are `_compatible.mp4` and originals remain `_not_compatible`.
-- [ ] After conversion, `multi_audio_compatible.mp4` has video copied and audio track 1 re-encoded to AAC (`ffprobe` confirms both are `aac`).
+- [ ] Before converting, the tool asks which `multi_audio` track to keep. Choosing 1 gives `multi_audio_compatible.mp4` with video copied and one AAC-LC track (re-encoded from AC-3).
 - [ ] Interrupting a conversion (close the window) leaves `..._underTranscoding_not_compatible.mp4`; the next scan offers to delete it.
 - [ ] File names with `&`, `!`, `%`, `[` `]` and spaces are handled.
 
@@ -324,9 +322,9 @@ Keep one audio:
 
 ## 12. Known limitations
 
-- Codec-only compatibility: profile, bit depth, resolution, frame rate and bitrate are not checked.
+- Frame rate and bitrate are not checked. Dolby Vision without an HDR10 base layer is not tone-mapped correctly.
 - `-crf 20` with `-preset medium` is a good general default but not tuned to a specific projector's bitrate ceiling.
-- Only the first video stream is kept. Attached pictures such as cover art are not handled specially.
+- Only the first video stream is kept (cover art is skipped).
 - Subtitles and data streams are always dropped.
 - The scanner does not recurse.
 - `make_compatible.bat` is the older, less robust implementation and may mishandle `!` in file names.
